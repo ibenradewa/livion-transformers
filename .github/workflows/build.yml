@@ -1,4 +1,4 @@
-name: LIVION Fabric 1.21.1
+name: LIVION Fabric 1.21.1 - Build Fix V2
 
 on:
   push:
@@ -12,11 +12,12 @@ permissions:
 
 jobs:
   build:
-    name: Build LIVION Minecraft 1.21.1
+    name: Build LIVION 1.21.1
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout Source Code
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java 21
@@ -30,75 +31,208 @@ jobs:
         with:
           gradle-version: '9.2.1'
 
-      - name: Verify Minecraft 1.21.1
+      - name: Inspect Repository
         run: |
-          set -eu
+          echo "Repository structure:"
+          find . -maxdepth 5 -type f \
+            -not -path './.git/*'
 
-          echo "Checking Minecraft version..."
+      - name: Auto Detect and Extract Project
+        id: project
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
 
-          grep -F "com.mojang:minecraft:1.21.1'" build.gradle
+          root = Path.cwd()
 
+          def find_projects():
+              return [
+                  p.parent for p in root.rglob("build.gradle")
+                  if ".git" not in p.parts
+                  and ".gradle" not in p.parts
+                  and (p.parent / "settings.gradle").is_file()
+                  and (
+                      p.parent / "src/main/resources/fabric.mod.json"
+                  ).is_file()
+              ]
+
+          projects = find_projects()
+
+          if not projects:
+              print("Searching for source ZIP...")
+
+              archives = [
+                  p for p in root.rglob("*.zip")
+                  if ".git" not in p.parts
+              ]
+
+              candidates = []
+
+              for archive in archives:
+                  if not zipfile.is_zipfile(archive):
+                      continue
+
+                  with zipfile.ZipFile(archive) as z:
+                      if any(
+                          n.split("/")[-1] == "build.gradle"
+                          for n in z.namelist()
+                      ):
+                          candidates.append(archive)
+
+              if len(candidates) != 1:
+                  raise SystemExit(
+                      "Upload exactly one LIVION source ZIP "
+                      "or the extracted source project."
+                  )
+
+              archive = candidates[0]
+              destination = root / "_livion_source"
+
+              print("Extracting:", archive)
+
+              destination.mkdir(exist_ok=False)
+
+              with zipfile.ZipFile(archive) as z:
+                  files = z.infolist()
+
+                  if len(files) > 10000:
+                      raise SystemExit("Too many ZIP entries")
+
+                  if sum(f.file_size for f in files) > 500_000_000:
+                      raise SystemExit("ZIP exceeds size limit")
+
+                  for entry in files:
+                      target = (
+                          destination / entry.filename
+                      ).resolve()
+
+                      if not target.is_relative_to(destination):
+                          raise SystemExit("Invalid ZIP path")
+
+                  z.extractall(destination)
+
+              projects = find_projects()
+
+          if len(projects) != 1:
+              raise SystemExit(
+                  "Expected exactly one valid Gradle project. "
+                  f"Found: {len(projects)}"
+              )
+
+          project = projects[0].resolve()
+          relative = project.relative_to(root).as_posix()
+
+          if "\n" in relative or "\r" in relative:
+              raise SystemExit("Invalid project directory")
+
+          print("Project found:", relative)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"dir={relative}", file=output)
+          PY
+
+      - name: Verify Minecraft 1.21.1
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
           python3 - <<'PY'
           import json
+          import re
+          from pathlib import Path
 
-          with open("src/main/resources/fabric.mod.json") as f:
-              mod = json.load(f)
+          gradle = Path("build.gradle").read_text()
 
-          version = mod["depends"]["minecraft"]
+          metadata = json.loads(
+              Path("src/main/resources/fabric.mod.json").read_text()
+          )
+
+          version = metadata["depends"]["minecraft"]
+
+          print("Minecraft:", version)
+          print("Mod:", metadata["name"])
+          print("Mod version:", metadata["version"])
 
           if version != "1.21.1":
               raise SystemExit(
-                  f"ERROR: Expected Minecraft 1.21.1, found {version}"
+                  f"Incorrect Minecraft version: {version}"
               )
 
-          print("Minecraft 1.21.1 verified")
+          if not re.search(
+              r'com\.mojang:minecraft:1\.21\.1["\']',
+              gradle
+          ):
+              raise SystemExit(
+                  "build.gradle must target Minecraft 1.21.1"
+              )
+
+          print("Minecraft 1.21.1 configuration verified")
           PY
 
-      - name: Clean Build
-        run: gradle clean --no-daemon
-
       - name: Compile LIVION
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          gradle build \
+          gradle clean build \
             --no-daemon \
             --stacktrace \
             --warning-mode all
 
-      - name: Verify JAR
+      - name: Verify and Rename JAR
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
           python3 - <<'PY'
-          import glob
           import json
+          import os
+          import shutil
           import zipfile
+          from pathlib import Path
 
           jars = [
-              f for f in glob.glob("build/libs/*.jar")
-              if not f.endswith("-sources.jar")
-              and not f.endswith("-dev.jar")
+              p for p in Path("build/libs").glob("*.jar")
+              if not p.name.endswith(
+                  ("-sources.jar", "-dev.jar", "-javadoc.jar")
+              )
           ]
 
-          if not jars:
-              raise SystemExit("No mod JAR generated")
+          if len(jars) != 1:
+              raise SystemExit(
+                  f"Expected one mod JAR, found {len(jars)}"
+              )
 
-          for jar in jars:
-              with zipfile.ZipFile(jar) as archive:
-                  mod = json.loads(
-                      archive.read("fabric.mod.json")
-                  )
+          jar = jars[0]
 
-                  if mod["depends"]["minecraft"] != "1.21.1":
-                      raise SystemExit("Incorrect Minecraft version")
+          with zipfile.ZipFile(jar) as z:
+              mod = json.loads(z.read("fabric.mod.json"))
 
-                  print("Verified:", jar)
+              if mod["id"] != "livion":
+                  raise SystemExit("Incorrect mod ID")
+
+              if mod["depends"]["minecraft"] != "1.21.1":
+                  raise SystemExit("Incorrect Minecraft version")
+
+              if not any(
+                  name.endswith(".class")
+                  for name in z.namelist()
+              ):
+                  raise SystemExit("Missing compiled Java classes")
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "livion-release"
+          output.mkdir(exist_ok=True)
+
+          target = output / "LIVION-Fabric-1.21.1.jar"
+
+          shutil.copy2(jar, target)
+
+          print("BUILD SUCCESSFUL")
+          print("Output:", target)
+          print("Size:", target.stat().st_size, "bytes")
           PY
 
-      - name: Upload LIVION JAR
+      - name: Upload LIVION Mod
         uses: actions/upload-artifact@v4
         with:
-          name: LIVION-FABRIC-1.21.1
-          path: |
-            build/libs/*.jar
-            !build/libs/*-sources.jar
-            !build/libs/*-dev.jar
+          name: LIVION-Fabric-1.21.1
+          path: ${{ runner.temp }}/livion-release/*.jar
           if-no-files-found: error
           retention-days: 30
